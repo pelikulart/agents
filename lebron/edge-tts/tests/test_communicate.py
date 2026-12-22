@@ -1,0 +1,232 @@
+"""Tests for the pure helpers and offline behaviour of edge_tts.communicate."""
+
+from xml.sax.saxutils import escape
+
+import pytest
+
+from edge_tts.communicate import Communicate
+from edge_tts.config import TTSConfig
+from edge_tts.protocol import (
+    get_headers_and_data,
+    mkssml,
+    parse_binary_message,
+    parse_text_message,
+    ssml_headers_plus_data,
+)
+from edge_tts.text import remove_incompatible_characters, split_text_by_byte_length
+
+
+class TestGetHeadersAndData:
+    def test_parses_headers_and_body(self) -> None:
+        message = b"Path:audio\r\nX-RequestId:abc\r\n\r\nBODY"
+        header_length = message.find(b"\r\n\r\n")
+        headers, data = get_headers_and_data(message, header_length)
+        assert headers == {b"Path": b"audio", b"X-RequestId": b"abc"}
+        # Only the first CRLF of the separator is skipped; JSON parsing of
+        # text frames tolerates the leftover whitespace.
+        assert data == b"\r\nBODY"
+
+    def test_value_may_contain_colon(self) -> None:
+        message = b"X-Timestamp:12:34:56\r\n\r\n"
+        headers, _ = get_headers_and_data(message, message.find(b"\r\n\r\n"))
+        assert headers == {b"X-Timestamp": b"12:34:56"}
+
+    def test_rejects_str(self) -> None:
+        with pytest.raises(TypeError):
+            get_headers_and_data("Path:audio", 10)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("header_length", [-1, 11, 100])
+    def test_rejects_out_of_range_header_length(self, header_length: int) -> None:
+        with pytest.raises(ValueError):
+            get_headers_and_data(b"Path:audio", header_length)
+
+    def test_rejects_malformed_header_line(self) -> None:
+        with pytest.raises(ValueError):
+            get_headers_and_data(b"NotAHeader\r\n\r\n", 10)
+
+
+class TestParseMessages:
+    def test_parse_text_message(self) -> None:
+        headers, body = parse_text_message(b"Path:audio\r\nX-RequestId:abc\r\n\r\nBODY")
+        assert headers == {b"Path": b"audio", b"X-RequestId": b"abc"}
+        assert body == b"BODY"
+
+    def test_parse_text_message_rejects_invalid_input(self) -> None:
+        with pytest.raises(TypeError):
+            parse_text_message("Path:audio\r\n\r\n")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            parse_text_message(b"Path:audio")
+        with pytest.raises(ValueError):
+            parse_text_message(b"NotAHeader\r\n\r\nBODY")
+
+    @pytest.mark.parametrize(
+        "raw_headers",
+        [
+            b"Path:audio\r\nX-RequestId:abc\r\n",
+            b"Path:audio\r\nX-RequestId:abc",
+        ],
+    )
+    def test_parse_binary_message(self, raw_headers: bytes) -> None:
+        frame = len(raw_headers).to_bytes(2, "big") + raw_headers + b"MP3"
+        headers, body = parse_binary_message(frame)
+        assert headers == {b"Path": b"audio", b"X-RequestId": b"abc"}
+        assert body == b"MP3"
+
+    def test_parse_binary_message_zero_header_length(self) -> None:
+        assert parse_binary_message(b"\x00\x00MP3") == ({}, b"MP3")
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            b"",
+            b"\x00",
+            b"\x00\x05abc",
+            b"\x00\x05abcd",
+            len(b"NotAHeader").to_bytes(2, "big") + b"NotAHeader",
+        ],
+    )
+    def test_parse_binary_message_rejects_malformed_frames(self, frame: bytes) -> None:
+        with pytest.raises(ValueError):
+            parse_binary_message(frame)
+
+    def test_parse_binary_message_rejects_str(self) -> None:
+        with pytest.raises(TypeError):
+            parse_binary_message("abc")  # type: ignore[arg-type]
+
+
+class TestRemoveIncompatibleCharacters:
+    def test_replaces_control_characters_with_space(self) -> None:
+        assert remove_incompatible_characters("a\vb\x00c\x1fd") == "a b c d"
+
+    def test_keeps_tab_newline_and_carriage_return(self) -> None:
+        assert remove_incompatible_characters("a\tb\nc\rd") == "a\tb\nc\rd"
+
+    def test_accepts_bytes(self) -> None:
+        assert remove_incompatible_characters("é\v".encode()) == "é "
+
+    def test_rejects_other_types(self) -> None:
+        with pytest.raises(TypeError):
+            remove_incompatible_characters(1)  # type: ignore[arg-type]
+
+
+class TestSplitTextByByteLength:
+    def test_short_text_is_single_chunk(self) -> None:
+        assert list(split_text_by_byte_length("hello world", 100)) == [b"hello world"]
+
+    def test_prefers_newline_over_space(self) -> None:
+        chunks = list(split_text_by_byte_length("aa bb\ncc dd", 8))
+        assert chunks == [b"aa bb", b"cc dd"]
+
+    def test_splits_on_space(self) -> None:
+        chunks = list(split_text_by_byte_length("one two three four", 9))
+        assert chunks == [b"one two", b"three", b"four"]
+
+    def test_chunks_are_stripped_and_empty_dropped(self) -> None:
+        chunks = list(split_text_by_byte_length("   a   b   ", 3))
+        assert chunks == [b"a", b"b"]
+
+    def test_hard_split_without_whitespace(self) -> None:
+        # Regression test for #506.
+        chunks = list(split_text_by_byte_length("abcdefghij", 4))
+        assert chunks == [b"abcd", b"efgh", b"ij"]
+
+    def test_never_splits_multibyte_character(self) -> None:
+        text = "ééééé"  # 2 bytes each
+        chunks = list(split_text_by_byte_length(text, 3))
+        assert all(len(c) <= 3 for c in chunks)
+        assert "".join(c.decode("utf-8") for c in chunks) == text
+
+    def test_never_splits_xml_entity(self) -> None:
+        text = escape("aaaa&bbbb")  # aaaa&amp;bbbb
+        chunks = list(split_text_by_byte_length(text, 6))
+        assert chunks == [b"aaaa", b"&amp;b", b"bbb"]
+
+    @pytest.mark.parametrize(
+        "text",
+        ["word " * 500, "x" * 3000, "日本語" * 400, escape("a&b<c>d " * 300)],
+        ids=["words", "no-whitespace", "multibyte", "entities"],
+    )
+    def test_chunks_respect_limit_and_preserve_content(self, text: str) -> None:
+        limit = 100
+        chunks = list(split_text_by_byte_length(text, limit))
+        assert all(0 < len(c) <= limit for c in chunks)
+        # Splitting may only drop whitespace, never content.
+        assert b"".join(b"".join(chunks).split()) == b"".join(text.encode().split())
+
+    def test_mixed_boundaries_across_successive_windows(self) -> None:
+        text = "intro x\n完結&amp;🦊\nnext &lt;end"
+        assert list(split_text_by_byte_length(text, 9)) == [
+            b"intro x",
+            "完結".encode(),
+            "&amp;🦊".encode(),
+            b"next",
+            b"&lt;end",
+        ]
+
+    def test_entity_larger_than_limit_raises(self) -> None:
+        with pytest.raises(ValueError):
+            list(split_text_by_byte_length("&amp;&amp;", 3))
+
+    def test_accepts_bytes(self) -> None:
+        assert list(split_text_by_byte_length(b"a b", 1)) == [b"a", b"b"]
+
+    def test_rejects_non_positive_length(self) -> None:
+        with pytest.raises(ValueError):
+            list(split_text_by_byte_length("abc", 0))
+
+    def test_rejects_other_types(self) -> None:
+        with pytest.raises(TypeError):
+            list(split_text_by_byte_length(1, 10))  # type: ignore[arg-type]
+
+
+class TestSsml:
+    def test_mkssml(self) -> None:
+        tc = TTSConfig("en-US-GuyNeural", "+5%", "-10%", "+2Hz", "WordBoundary")
+        assert mkssml(tc, b"hi &amp; bye") == (
+            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' "
+            "xml:lang='en-US'>"
+            "<voice name='Microsoft Server Speech Text to Speech Voice "
+            "(en-US, GuyNeural)'>"
+            "<prosody pitch='+2Hz' rate='+5%' volume='-10%'>hi &amp; bye</prosody>"
+            "</voice></speak>"
+        )
+
+    def test_ssml_headers_plus_data(self) -> None:
+        assert ssml_headers_plus_data("rid", "ts", "<speak/>") == (
+            "X-RequestId:rid\r\n"
+            "Content-Type:application/ssml+xml\r\n"
+            "X-Timestamp:tsZ\r\n"
+            "Path:ssml\r\n\r\n<speak/>"
+        )
+
+
+class TestCommunicateInit:
+    def test_text_is_cleaned_and_escaped(self) -> None:
+        assert list(Communicate("a < b\v& c").texts) == [b"a &lt; b &amp; c"]
+
+    @pytest.mark.parametrize(
+        "kwargs, exc",
+        [
+            ({"text": 1}, TypeError),
+            ({"text": "x", "proxy": 1}, TypeError),
+            ({"text": "x", "connect_timeout": "1"}, TypeError),
+            ({"text": "x", "receive_timeout": None}, TypeError),
+            ({"text": "x", "connect_timeout": True}, TypeError),
+            ({"text": "x", "connect_timeout": 0}, TypeError),
+            ({"text": "x", "receive_timeout": -1}, TypeError),
+            ({"text": "x", "connector": object()}, TypeError),
+            ({"text": "x", "max_retries": -1}, TypeError),
+            ({"text": "x", "max_retries": 1.5}, TypeError),
+            ({"text": "x", "max_retries": True}, TypeError),
+            ({"text": "x", "retry_delay": -1}, TypeError),
+            ({"text": "x", "retry_delay": "1"}, TypeError),
+            ({"text": "x", "rate": "fast"}, ValueError),
+            ({"text": "x", "boundary": "word"}, ValueError),
+            ({"text": "x", "boundary": 1}, TypeError),
+        ],
+    )
+    def test_invalid_arguments(
+        self, kwargs: dict[str, object], exc: type[Exception]
+    ) -> None:
+        with pytest.raises(exc):
+            Communicate(**kwargs)  # type: ignore[arg-type]

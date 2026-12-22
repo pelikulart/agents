@@ -1,0 +1,65 @@
+/* Base styles */
+@import './styles/portal.css';
+
+/* Override Ant Design styles for consistency */
+.ant-btn-primary {
+  background: #1da1f2;
+  border-color: #1da1f2;
+}
+
+.ant-btn-primary:hover {
+  background: #1a91da;
+  border-color: #1a91da;
+}
+
+.ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: #1da1f2;
+}
+
+.ant-tabs-ink-bar {
+  background: #1da1f2;
+}
+
+.ant-select-focused .ant-select-selector {
+  border-color: #1da1f2 !important;
+  box-shadow: 0 0 0 2px rgba(29, 161, 242, 0.1) !important;
+}
+
+.ant-input:focus,
+.ant-input-focused {
+  border-color: #1da1f2;
+  box-shadow: 0 0 0 2px rgba(29, 161, 242, 0.1);
+}
+
+.ant-modal-header {
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.ant-modal-footer {
+  border-top: 1px solid #e5e7eb;
+}
+
+/* App container */
+.app {
+  min-height: 100vh;
+  background: #f5f7fa;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1f1f1;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c1c1c1;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a1a1a1;
+}
